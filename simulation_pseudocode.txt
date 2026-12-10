@@ -1,0 +1,437 @@
+PSEUDOCODE FOR THE crossing PACKAGE
+===================================
+
+Purpose: simulate one trading day, sweep config factors across many days,
+and optionally run the pilot -> selection -> validation policy study.
+This describes the code, not experimental results.
+Times are seconds after the open. Prices are dollars per share.
+
+Module map:  config.py (sections 2, 7)   market.py (3)   desk.py (1, 4, 5)
+             metrics.py (5, 6)   stats.py (7, 8)   sweep.py (7, 8)
+             experiment.py (8)   results.py (saving tables)
+
+DATA RECORDS
+------------
+Config:      market, order-flow, external-charge, and urgency assumptions.
+Policy:      name, holds for (short, medium, long), crossing_enabled.
+TradingDay:  configuration; one array per order attribute (arrival, trader
+             type, pod, side, shares), sorted by arrival; price times and
+             midpoints; arrival midpoints derived once.
+Order:       one row of TradingDay, built only for inspection.
+DeskState:   order sides, pods, remaining shares, FIFO buy queue,
+             FIFO sell queue, and the fill LOG (order, shares, time, internal).
+Fill table:  the log priced afterwards by price_fills(): midpoints, execution
+             price, cost components, risk penalty (one array per field).
+DayResult:   policy, daily summary for groups (all, short, medium, long),
+             optional fill DataFrame.
+
+DERIVED FILL VALUES
+    delay = execution time - original arrival time
+    execution cost = side * shares * (execution price - arrival midpoint) + fee
+
+FUNCTION TradingDay.midpoint_at(time)
+    RETURN linear interpolation of the day's pre-generated midpoint path
+END FUNCTION
+
+FUNCTION DeskState.queue_for(side)
+    RETURN buy queue if side is +1; otherwise return sell queue
+END FUNCTION
+
+
+1. MAIN ENTRY POINT: ONE DAY
+---------------------------
+FUNCTION run_simulation(config, holding_seconds, seed,
+                        immediate_external = FALSE, keep_fills = TRUE)
+    // In crossing/__init__.py; returns a DayResult.
+    IF config is omitted THEN use default Config
+
+    IF immediate_external THEN
+        policy = Policy("immediate_external", (0, 0, 0), crossing disabled)
+    ELSE
+        policy = Policy("chosen_holds", holding_seconds, crossing enabled)
+    END IF
+
+    day = generate_day(config, seed)
+    RETURN simulate_day(day, policy, keep_fills)
+END FUNCTION
+
+
+2. INPUT CHECKS
+---------------
+FUNCTION validate_config(config) AND validate_policy(policy)
+    REQUIRE positive duration, starting price, price step, mean order size,
+            impact reference quantity, and risk reference volatility
+    REQUIRE nonnegative volatility, arrival intensity, log-size deviation,
+            spread, fee, impact coefficient, and urgency multiplier
+    REQUIRE positive integer pod count and trading days per year
+    REQUIRE buy probability in [0, 1]
+    REQUIRE three nonnegative type probabilities summing to 1
+    REQUIRE three nonnegative type-specific urgency rates
+    REQUIRE all numeric parameters above are finite
+
+    FOR the policy
+        REQUIRE a name, three finite nonnegative holds, and a Boolean crossing flag
+        REQUIRE zero holds when crossing is disabled
+    END FOR
+    validate_policies also REQUIRES unique policy names
+END FUNCTION
+
+FUNCTION validate_day(day)
+    REQUIRE equal-length one-dimensional price-time and midpoint arrays,
+            with at least two entries
+    REQUIRE finite, strictly increasing times from open through close
+    REQUIRE finite positive midpoints
+    REQUIRE sorted arrivals within [open, close], unique order identifiers,
+            valid trader types and sides, and positive integer shares
+END FUNCTION
+
+
+3. GENERATE THE RANDOM DAY
+--------------------------
+FUNCTION generate_day(config, seed)
+    validate_config(config)
+    CREATE six independent random streams from the seed:
+        arrivals, trader types, pods, directions, sizes, prices
+    orders = generate_orders(config, first five streams)
+    times, midpoints = generate_price_path(config, price stream)
+    RETURN TradingDay(config, orders, times, midpoints)
+END FUNCTION
+
+FUNCTION generate_orders(config, arrival_rng, type_rng, pod_rng, side_rng, size_rng)
+    expected_count = arrival_rate_per_hour * day_seconds / 3600
+    count = DRAW Poisson(expected_count)
+    arrivals = SORT count Uniform(0, day_seconds) draws
+
+    DRAW trader types using trader_probabilities
+        // Default shares of order arrivals: short 70%, medium 25%, long 5%.
+        // Each type's expected rate is total arrival rate * its probability.
+    DRAW an equally likely pod within each type
+        // Pod identifiers are distinct across types.
+    DRAW buy/sell sides using buy_probability
+
+    log_mean = LOG(mean_order_shares) - size_log_sigma^2 / 2
+    DRAW sizes from Lognormal(log_mean, size_log_sigma)
+    REJECT nonfinite or overflowing sizes
+    ROUND sizes to whole shares, with a minimum of 1
+
+    RETURN order columns in arrival order; position is the order identifier
+END FUNCTION
+
+FUNCTION generate_price_path(config, price_rng)
+    CREATE price times from 0 to close using price_step_seconds
+    INCLUDE the close exactly
+    variance_per_second = annual_volatility^2
+                          / (trading_days_per_year * day_seconds)
+    price = start_price
+
+    FOR each consecutive time interval of length dt
+        shock = DRAW standard Normal
+        price = price * EXP(-0.5 * variance_per_second * dt
+                           + SQRT(variance_per_second * dt) * shock)
+        STORE price
+    END FOR
+
+    REQUIRE finite positive prices
+    RETURN price times and midpoint prices
+END FUNCTION
+
+
+4. BUILD AND PROCESS EVENTS
+---------------------------
+FUNCTION generate_events(arrivals, holds, close)
+    // Called only when crossing is enabled.
+    CREATE an empty event priority queue
+
+    FOR each order at index i
+        ADD (order.arrival, ARRIVAL, i)
+        hold = policy's holding time for this trader type
+        IF hold > 0 THEN
+            deadline = MIN(order.arrival + hold, market close)
+            ADD (deadline, DEADLINE, i)
+        END IF
+    END FOR
+    ADD (market close, MARKET_CLOSE, no order)
+
+    ORDER events by time, event priority, then order index
+        // At equal times: ARRIVAL before DEADLINE before MARKET_CLOSE.
+        // These original deadlines are never reset after partial fills.
+    RETURN event queue
+END FUNCTION
+
+FUNCTION simulate_day(day, policy, keep_fills = FALSE, validate = TRUE)
+    IF validate THEN validate_policy(policy) AND validate_day(day)
+        // A sweep validates once per day, then passes validate = FALSE.
+
+    IF crossing is disabled THEN
+        log = every order, all its shares, at its arrival, external
+            // Same result as the event loop, without running it.
+    ELSE
+        log = run_desk(day, policy)
+    END IF
+
+    fills = price_fills(day, log)
+    summary = summarize_fills(day, fills)
+    RETURN DayResult(policy, summary, fill DataFrame if keep_fills)
+END FUNCTION
+
+FUNCTION run_desk(day, policy)
+    INITIALIZE remaining shares to each order's submitted quantity
+    INITIALIZE empty FIFO buy queue, FIFO sell queue, and fill log
+    events = generate_events(arrivals, per-order holds, close)
+
+    WHILE events remain
+        time, event_type, order_index = REMOVE earliest event
+
+        IF event_type is MARKET_CLOSE THEN
+            FOR each order still in either pending queue
+                execute_remainder(state, order_index, time)
+            END FOR
+
+        ELSE IF event_type is DEADLINE THEN
+            execute_remainder(state, order_index, time)
+
+        ELSE    // An arrival.
+            match_order(state, order_index, time)
+
+            IF this order still has remaining shares THEN
+                hold = policy's holding time for its trader type
+                IF hold = 0 OR time = market close THEN
+                    execute_remainder(state, order_index, time)
+                    // A zero-hold remainder leaves during this arrival event.
+                ELSE
+                    APPEND (order, pod) to its side's FIFO pending queue
+                END IF
+            END IF
+        END IF
+    END WHILE
+
+    REQUIRE zero remaining shares for every order
+    RETURN the fill log as arrays
+END FUNCTION
+
+
+5. MATCHING AND EXECUTION HELPERS
+---------------------------------
+FUNCTION match_order(state, incoming_index, time)
+    opposing_queue = queue_for(-incoming side)
+
+    FOR each waiting order in FIFO order
+        IF waiting.pod = incoming.pod THEN CONTINUE
+
+        quantity = MIN(incoming remaining shares, waiting remaining shares)
+        state.record(waiting_index, quantity, time, internal = TRUE)
+        state.record(incoming_index, quantity, time, internal = TRUE)
+            // Each matched quantity produces two order-leg fills.
+
+        IF waiting has no shares left THEN REMOVE it from the queue
+        IF incoming has no shares left THEN STOP matching
+    END FOR
+END FUNCTION
+
+FUNCTION execute_remainder(state, order_index, time)
+    quantity = remaining shares for this order
+    IF quantity > 0 THEN
+        state.record(order_index, quantity, time, internal = FALSE)
+    END IF
+    REMOVE the order from its pending queue, if present
+        // An already-filled order's deadline does nothing.
+END FUNCTION
+
+FUNCTION DeskState.record(order_index, quantity, time, internal)
+    APPEND (order_index, quantity, time, internal) to the fill log
+    DECREASE the order's remaining shares by quantity
+END FUNCTION
+
+FUNCTION price_fills(day, logged orders, quantities, times, internal flags)
+    // In metrics.py. Every line below runs on whole arrays at once.
+    arrival_midpoint = day.arrival_midpoints[order]
+    midpoint = day.midpoint_at(time)
+
+    IF internal THEN
+        spread_per_share = 0
+        impact_per_share = 0
+        fee = 0
+    ELSE
+        spread_per_share = midpoint * full_spread_bps / 20000
+        impact_per_share = midpoint * impact_bps / 10000
+                           * SQRT(quantity / impact_reference_shares)
+        fee = quantity * fee_per_share
+    END IF
+
+    execution_price = midpoint + order.side * (spread_per_share + impact_per_share)
+    price_move_cost = order.side * quantity * (midpoint - arrival_midpoint)
+    delay_minutes = (time - order.arrival) / 60
+    risk_penalty = quantity * arrival_midpoint / 10000 * delay_minutes
+                   * this type's delay_bps_per_minute * urgency_scale
+                   * (annual_volatility / reference_volatility)^2
+
+    RETURN arrays of prices, times, quantity, and components:
+        spread cost = quantity * spread_per_share
+        impact cost = quantity * impact_per_share
+        fee, price_move_cost, execution cost, and separate risk_penalty
+
+    // Actual cost is side * quantity * (execution_price - arrival_midpoint) + fee.
+    // Do not add spread and impact to that expression a second time.
+    // The risk penalty enters the objective, not actual execution cost.
+END FUNCTION
+
+
+6. MEASUREMENTS
+---------------
+FUNCTION summarize_fills(day, fills)
+    // Computed for every group at once: all, short, medium, long
+    // (per-type sums use a bincount over trader type).
+    total_shares = SUM submitted order shares
+    notional = SUM(order shares * original arrival midpoint)
+    actual_cost = SUM fill execution costs
+    risk = SUM fill risk penalties
+    objective = actual_cost + risk
+
+    crossing_rate = SUM internally executed share legs / total_shares
+    mean_delay = SUM(fill shares * fill delay) / total_shares
+    dollars_to_bps = 10000 / notional
+
+    RETURN {metric: [all, short, medium, long]} for order count, shares,
+           notional, all cost components, actual cost, risk, objective,
+           their bps equivalents, crossing_rate, and mean_delay
+
+    // Use zero for ratios with an empty denominator.
+    // A trader-type summary uses that type's own volume and arrival notional.
+END FUNCTION
+
+
+7. PRESET POLICY COMPARISON
+---------------------------
+FUNCTION candidate_policies()
+    ADD immediate external execution with zero holds and crossing disabled
+    ADD uniform holds of 5, 15, 30, 60, 120, and 300 seconds
+    ADD combinations from the Cartesian product:
+        short holds  = {0, 15, 30}
+        medium holds = {0, 60, 120}
+        long holds   = {0, 120, 300}
+    SKIP holding-time tuples already represented, including the all-zero tuple
+    RETURN the 33 unique preset policies
+END FUNCTION
+
+FUNCTION confidence_interval(daily_values, confidence)
+    REQUIRE at least two finite observations and confidence between 0 and 1
+    mean = AVERAGE daily_values
+    sd = SAMPLE_STANDARD_DEVIATION(daily_values)
+    critical = Student-t quantile((1 + confidence) / 2, number of days - 1)
+    half_width = critical * sd / SQRT(number of days)
+    RETURN mean, sd, mean - half_width, mean + half_width, half_width
+END FUNCTION
+
+FUNCTION summarize(daily rows, group columns, metrics, confidence)
+    FOR each group and metric
+        CALCULATE n, mean, sd, and the Student-t interval across days
+    END FOR
+    RETURN a long table: one row per group and metric
+END FUNCTION
+
+FUNCTION evaluate_day(config, policies, seed, phase, replication)
+    day_seed = DERIVE_SEED(seed, phase, replication)
+    day = generate_day(config, day_seed)
+    baseline = simulate_day(day, immediate benchmark, validate = FALSE)
+
+    FOR each policy
+        outcome = baseline IF policy is the benchmark
+                  ELSE simulate_day(day, policy, validate = FALSE)
+        savings_dollars = baseline actual cost - policy actual cost
+        savings_bps = baseline cost bps - policy cost bps
+        objective_improvement_bps = baseline objective bps - policy objective bps
+            // Paired per group: all, short, medium, long.
+    END FOR
+    RETURN a DataFrame: one row per policy and group, with replication and seed
+
+    // Policies share the entire day; simulation itself makes no random draws.
+    // Scenario identifiers are omitted from day seeds deliberately: overlapping
+    // phase/replication identifiers share streams across factorial scenarios.
+END FUNCTION
+
+FUNCTION sweep(factors, base_config, policies, days, seed, phase, workers)
+    REQUIRE days >= 2 and valid, uniquely named policies
+    ADD the immediate benchmark if it is missing
+    scenarios = scenario_grid(factors, base_config)
+    jobs = every (scenario, replication) pair
+    RUN evaluate_day for every job across a pool of worker processes
+        // Days are independent; workers = 1 runs serially.
+    RETURN daily rows with scenario identifier and factor values as columns
+END FUNCTION
+
+
+8. SCENARIOS, PILOT PLANNING, AND FRESH VALIDATION
+-------------------------------------------------
+FUNCTION scenario_grid(factor_levels, base_config)
+    // Any Config fields may be factors; run_experiment uses DEFAULT_LEVELS:
+        arrival_rate_per_hour = {120, 240, 480}
+        annual_volatility    = {0.15, 0.25, 0.40}
+        buy_probability      = {0.50, 0.65}
+        urgency_scale        = {0, 1, 2}
+    REQUIRE nonempty levels for every factor
+
+    FOR every combination in the Cartesian product of the levels
+        COPY base_config and replace the four factor values
+        VALIDATE the resulting configuration
+        YIELD scenario identifier, factor values, and configuration
+    END FOR
+    // Defaults define 54 scenarios; other assumptions retain their base values.
+END FUNCTION
+
+FUNCTION plan_replications(sd, pilot_days, minimum, maximum,
+                           target_half_width_bps, confidence)
+    // sd = pilot_sd(pilot summary): LARGEST pilot sample SD among
+    //      paired savings bps and paired objective-improvement bps
+    critical = Student-t quantile((1 + confidence) / 2, pilot_days - 1)
+    requested = MAX(minimum, CEILING((critical * sd / target_half_width_bps)^2))
+    RETURN actual count = MIN(requested, maximum), requested count,
+           cap-hit flag, and target half-width
+END FUNCTION
+
+FUNCTION run_experiment(base_config, factor_levels, policies, budgets, seed)
+    DEFAULT pilot days = 10, selection minimum = 40, validation minimum = 60,
+            maximum days = 200, confidence = 0.95, target half-width = 0.15 bps
+    VALIDATE day budgets, confidence, and target
+    USE candidate_policies() if policies are omitted
+    IDENTIFY uniform policies by equality of their three holding times
+        // Include the immediate benchmark as the zero-hold option.
+    REQUIRE a fixed crossing reference with holds (30, 120, 300)
+    INITIALIZE output with design metadata and empty observation/summary tables
+
+    FOR each scenario from scenario_grid()
+        config = this scenario's configuration
+        pilot = summarize(evaluate_days(config, all candidates, pilot days,
+                                        seed, phase = 0))
+        selection_plan = plan_replications(pilot summaries, pilot days,
+                                          selection minimum, maximum days,
+                                          target half-width, confidence)
+        selection = summarize(evaluate_days(config, all candidates,
+                                            selection_plan.count, seed, phase = 1))
+
+        selected = LOWEST mean daily objective bps among selection summaries
+        uniform = LOWEST mean daily objective bps among uniform policies
+            // Break ties by smaller total hold, then policy name.
+            // This ranks preset policies; it does not establish a global optimum.
+
+        validation_policies = UNIQUE immediate, selected, uniform, fixed reference
+        pilot_subset = pilot summaries for validation_policies
+        validation_plan = plan_replications(pilot_subset, pilot days,
+                                           validation minimum, maximum days,
+                                           target half-width, confidence)
+        validation = summarize(evaluate_days(config, validation_policies,
+                                             validation_plan.count, seed, phase = 2))
+
+        STORE factor levels, policy choices, and both sample-size plans
+        ANNOTATE selection and validation summaries with scenario identifiers,
+                 selected/fixed policy flags, and achieved precision flags
+        STORE validation daily observations and trader-type observations
+    END FOR
+
+    RETURN DataFrames: scenarios, selection summaries, validation summaries,
+           validation daily observations (all groups); plus design metadata
+
+    // Budgets are fixed before generating that phase's new days.
+    // Phase 2 never determines which policy is selected.
+    // A capped pilot plan can miss the target; report achieved half-widths.
+    // All outputs remain in memory; only save_results() writes files.
+END FUNCTION
